@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-《大都市》投稿稿件格式自检（dadushi-journal 技能通用版，11类检查）
+通用投稿稿件格式自检（17类检查，R1-R18，R5/R8 已移除）
 
 固化自2026-10-29~11-03两篇实稿的自检实践。通用化改造说明：
-原版（dadushi/audit_loop.py）为第一稿硬编码版（文件路径/城市锚点/作者字段/表引出语/
-缩写检查均写死），不可直接复用于新稿——本版将稿件专属项参数化，格式通用项保留。
+原版为第一稿硬编码版（文件路径/地名锚点/作者字段/表引出语/缩写检查均写死），
+不可直接复用于新稿——本版将稿件专属项参数化，格式通用项保留。
 R5/R8 已在通用化时移除，编号保留原位（防止外部引用错位）。
 
 用法：
@@ -13,7 +13,7 @@ R5/R8 已在通用化时移除，编号保留原位（防止外部引用错位�
                          [--refs-max 14] [--chars-min 3800] [--chars-max 8000]
                          [--min-cites 8]
 
---must-contain：稿件专属必含词（城市锚点、作者简介要素、表引出语等，逗号分隔）
+--must-contain：稿件专属必含词（地名/机构锚点、作者简介要素、表引出语等，逗号分隔）
 退出码：0=全部PASS  1=有FAIL  2=文件/参数错误
 原则：FAIL先甄别真伪再动稿——工具也会误报（协议名≠缩写、文献条目编号≠漏上标）。
 
@@ -56,6 +56,12 @@ def main():
     allt = full + '\n' + tbl_text
     issues = []
 
+    # 文献区标题识别（中英文常见写法统一）。R3/R7/R14/R15 共用，避免某处漏判
+    # 把文献表误当正文（会造成虚引检测失效、上标误报等连锁错误）。
+    def is_ref_heading(text):
+        t = text.strip().rstrip('：:').strip()
+        return t in ('参考文献', 'References', 'REFERENCES', 'Reference', 'Bibliography')
+
     def check(name, cond, msg=''):
         status = 'PASS' if cond else 'FAIL'
         print(f"[{status}] {name}" + (f' — {msg}' if msg and not cond else ''))
@@ -89,14 +95,40 @@ def main():
           args.chars_min <= body_chars <= args.chars_max, f'当前{body_chars}')
 
     # R3 引用标注双向对应
-    cited = set()
-    for m in re.finditer(r'\[(\d+)(?:-(\d+))?\]', full):
-        a = int(m.group(1))
-        b = int(m.group(2)) if m.group(2) else a
-        cited.update(range(a, b + 1))
+    # 关键：cited 只能从正文区抓。若把文献表也计入，文献表自带的 [n] 会被误认成
+    # 正文引用，导致「列了文献但正文没引」的虚引检测永久 PASS（实测假阴性）。
+    # 正文区 = 首次出现「参考文献」行之前的段落；之后为文献区。
+    body_for_cite, ref_start = [], False
+    for p in paras:
+        if is_ref_heading(p.text):
+            ref_start = True
+            continue
+        if not ref_start:
+            body_for_cite.append(p.text)
+    body_cite_text = '\n'.join(body_for_cite)
+
+    def parse_cite_nums(s):
+        """解析 [2] / [2-4] / [2,3] / [2,3,5-7] 为编号集合。
+        审稿规范要求连续引用合并标注（[2][3]→[2,3]、[2][3][4]→[2-4]）；
+        旧正则只认 [n] 与 [n-m]，遇 [2,3] 会整段漏读，造成虚引误判。"""
+        nums = set()
+        for m in re.finditer(r'\[([\d,\-\s]+)\]', s):
+            for part in m.group(1).split(','):
+                part = part.strip()
+                if not part:
+                    continue
+                if '-' in part:
+                    a, _, b = part.partition('-')
+                    if a.strip().isdigit() and b.strip().isdigit():
+                        nums.update(range(int(a), int(b) + 1))
+                elif part.isdigit():
+                    nums.add(int(part))
+        return nums
+
+    cited = parse_cite_nums(body_cite_text)
     refnums, in_refs = set(), False
     for p in paras:
-        if p.text.strip().rstrip('：:') == '参考文献':
+        if is_ref_heading(p.text):
             in_refs = True
             continue
         if in_refs:
@@ -122,18 +154,30 @@ def main():
         check(f'R6 {name}', not m, str(m[:5]))
 
     # R7 引用标注上标渲染（仅正文区；文献条目编号不算）
+    # 兼容引用与正文混排在同一 run、或 [n] 被切成多个 run 的情况：
+    # 逐 run 展开成「字符→是否上标」的标志串，再按 [n] 在段中的位置取对应标志。
+    def char_sup_flags(p):
+        flags = []
+        for r in p.runs:
+            flags.extend([bool(r.font.superscript)] * len(r.text or ''))
+        return flags
+
     sup_ok, sup_bad, in_refs_zone = 0, 0, False
     for p in paras:
-        if p.text.strip().rstrip('：:') == '参考文献':
+        if is_ref_heading(p.text):
             in_refs_zone = True
         if in_refs_zone:
             continue
-        for r in p.runs:
-            if re.fullmatch(r'\[\d+(?:-\d+)?\]', r.text or ''):
-                if r.font.superscript:
-                    sup_ok += 1
-                else:
-                    sup_bad += 1
+        text = ''.join(r.text or '' for r in p.runs)
+        flags = char_sup_flags(p)
+        if len(flags) != len(text):
+            continue
+        for m in re.finditer(r'\[\d+(?:[-,]\d+)*\]', text):
+            seg = flags[m.start():m.end()]
+            if seg and all(seg):
+                sup_ok += 1
+            else:
+                sup_bad += 1
     check('R7 引用标注上标渲染', sup_bad == 0 and sup_ok >= args.min_cites,
           f'上标{sup_ok}个, 非上标{sup_bad}个')
 
@@ -145,7 +189,7 @@ def main():
     ref_entries = 0
     in_refs_zone = False
     for p in paras:
-        if p.text.strip().rstrip('：:') == '参考文献':
+        if is_ref_heading(p.text):
             in_refs_zone = True
             continue
         if not in_refs_zone:
@@ -153,11 +197,11 @@ def main():
         if not re.match(r'^\[\d+\]', p.text.strip()):
             continue
         ref_entries += 1
-        # 只查序号所在的 run（通常是首 run），整段任何上标都属异常
-        for r in p.runs:
-            if re.search(r'\[\d+\]', r.text or '') and r.font.superscript:
-                ref_super_bad += 1
-                break
+        text = ''.join(r.text or '' for r in p.runs)
+        flags = char_sup_flags(p)
+        m = re.match(r'\[\d+\]', text)
+        if m and len(flags) == len(text) and any(flags[m.start():m.end()]):
+            ref_super_bad += 1
     check('R14 文献表序号非上标', ref_super_bad == 0,
           f'文献{ref_entries}条, 序号误上标{ref_super_bad}条')
 
@@ -170,7 +214,7 @@ def main():
         in_refs_zone = False
         for p in paras:
             t = p.text.strip()
-            if t.rstrip('：:') == '参考文献':
+            if is_ref_heading(t):
                 in_refs_zone = True
                 continue
             if in_refs_zone:
@@ -220,7 +264,7 @@ def main():
     check('R10 一级标题连续', (nums == list(range(1, len(nums) + 1)) or expect0) and len(nums) >= 3,
           f'{nums}')
 
-    # R11 稿件专属必含词（城市锚点/作者要素/表引出语，由调用者按稿提供）
+    # R11 稿件专属必含词（地名/机构锚点/作者要素/表引出语，由调用者按稿提供）
     if args.must_contain:
         for w in [w.strip() for w in args.must_contain.split(',') if w.strip()]:
             check(f'R11 必含[{w[:16]}]', w in allt)
@@ -236,6 +280,71 @@ def main():
     for pat in ai_pats:
         m = re.findall(pat, allt)
         check(f'R13 无AI套话[{pat[:6]}]', not m, str(m[:2]))
+
+    # R16 引用标注合并规范（审稿高频意见固化）
+    # 规范：1 个 → [n]；2 个 → [n,m]；3 个及以上连续 → [n-m]（范围写法）。
+    # 不连续序号（如 [1,3,5]）按 GB/T 7714 保留逗号列举，不强制改范围。
+    # 正文区检测：既抓相邻独立标注 [1][2]，也查单个标注组内部写法是否合规。
+    def parse_group(inner):
+        nums, has_range = [], False
+        for part in re.split(r'[,，]', inner):
+            part = part.strip()
+            if not part:
+                continue
+            if '-' in part:
+                has_range = True
+                a, _, b = part.partition('-')
+                a, b = a.strip(), b.strip()
+                if a.isdigit() and b.isdigit():
+                    nums.extend(range(int(a), int(b) + 1))
+            elif part.isdigit():
+                nums.append(int(part))
+        return nums, has_range
+
+    r16_bad = []
+    adj_cites = re.findall(r'\[\d+\]\s*\[\d+\]', body_cite_text)
+    if adj_cites:
+        r16_bad.append(f'相邻独立标注{adj_cites[:3]}（应合并）')
+    for m in re.finditer(r'\[([\d,，\-]+)\]', body_cite_text):
+        nums, has_range = parse_group(m.group(1))
+        if len(nums) < 2:
+            continue
+        continuous = sorted(set(nums)) == list(range(min(nums), max(nums) + 1))
+        if len(nums) == 2 and has_range:
+            r16_bad.append(f'{m.group(0)}（2 条应用逗号 [n,m]）')
+        elif len(nums) >= 3 and continuous and not has_range:
+            r16_bad.append(f'{m.group(0)}（{len(nums)} 条连续应用范围 [a-b]）')
+    check('R16 引用标注合并规范', not r16_bad,
+          f'{len(r16_bad)}处: {r16_bad[:5]}')
+
+    # R17 口语化表达（审稿高频意见固化："另外，在技术上""有产生浪费的嫌疑"等）
+    # 只收录高频确定性口语模式，避免误伤学术 hedging（"可能/一定程度上"不在列）。
+    spoken_pats = [
+        r'另外[，,]在技术上',
+        r'有(?:产生|造成)?[^。；]{1,12}的嫌疑',
+        r'说白了', r'大白话', r'其实吧', r'呢[？?]',
+    ]
+    spoken_hits = []
+    for pat in spoken_pats:
+        spoken_hits.extend(re.findall(pat, allt))
+    check('R17 无口语化表达', not spoken_hits,
+          f'口语化{len(spoken_hits)}处: {spoken_hits[:3]}')
+
+    # R18 图表正文引用标识（审稿高频意见固化：图/表在段落中没有标识）
+    # 凡有图题/表题，正文须出现"如图N/表N所示"一类的引用标识；无图无表则 PASS。
+    # 图题识别：段落以"图N"/"表N"开头（可有空格），如"图1 系统架构"。
+    cap_nums = {'图': set(), '表': set()}
+    for p in paras:
+        m = re.match(r'^(图|表)\s*(\d+)', p.text.strip())
+        if m:
+            cap_nums[m.group(1)].add(m.group(2))
+    missing_refs = []
+    for kind, nums in cap_nums.items():
+        for n in nums:
+            if not re.search(rf'如{kind}\s*{n}|见{kind}\s*{n}|{kind}\s*{n}\s*所示', body_cite_text):
+                missing_refs.append(f'{kind}{n}')
+    check('R18 图表正文标识', not missing_refs,
+          f'图题/表题未在正文引用: {missing_refs[:8]}')
 
     print('\n' + '=' * 50)
     if issues:
