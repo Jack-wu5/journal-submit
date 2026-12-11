@@ -25,6 +25,16 @@ R5/R8 已在通用化时移除，编号保留原位（防止外部引用错位�
 --chars-min/max 等数字必须从**官网原始稿约**核对后填写，不能照抄第三方截图或凭印象。
 血案：把官网"摘要150-300字"误录为"300-350字"，自检参数也照错数字设，成稿327字超标
 却全 PASS。工具只按给定参数检查，参数错了工具看不出来——填参数前先回官网原文核对。
+
+v1.3.4 修正（均为实测复现的误报/漏检）：
+  R2 摘要识别覆盖"摘要标题独立成段"的排法（旧版会算出负字数）；
+  R2 新增英文摘要提示项 [INFO]（存在性 + 篇幅量级，不计入 FAIL、不影响退出码）；
+  R3/R7/R16 跳过年份写法（[2016-2020]、[2020]），不再把年份当引用编号；
+  R6 单位表补 km/kg/kWh/kN/MPa/Hz/dB/min（单字母单位与中文单位刻意不收，避免型号误报）；
+  R9 文献条目只在「参考文献」区内抓（旧版扫全文，正文 [n] 开头段落会被当文献）；
+  R9 类型标识补全 GB/T 7714-2015 全集（[R]/[P]/[DB]/[CP]/[A]/[CM]/[DS]）；
+  R9 期刊类尾部接受文章号与 DOI 收尾（旧版只认"数字-数字."，与 2.5 硬规则第 5 条冲突）；
+  R10 只认 1–30 的编号且编号后非年月日季周期（旧版把"2025 年 3 月…"当一级标题）。
 """
 import re
 import sys
@@ -68,6 +78,31 @@ def main():
         t = text.strip().rstrip('：:').strip()
         return t in ('参考文献', 'References', 'REFERENCES', 'Reference', 'Bibliography')
 
+    # 方括号内 ≥1900 的数字一律视为年份/编号写法（[2016-2020]、[2020]），不是引用标注。
+    # 引用序号通常 < 100，年份写法若被当成引用，会连锁造成 R3「缺文献」、R7「漏上标」误报。
+    YEAR_MIN = 1900
+
+    def _parse_inner(inner):
+        """解析标注内部编号，返回 (编号列表, 是否含范围写法)。跳过年份写法。"""
+        nums, has_range = [], False
+        for part in re.split(r'[,，]', inner):
+            part = part.strip()
+            if not part:
+                continue
+            if '-' in part:
+                a, _, b = part.partition('-')
+                a, b = a.strip(), b.strip()
+                if a.isdigit() and b.isdigit():
+                    if int(a) >= YEAR_MIN or int(b) >= YEAR_MIN:
+                        continue  # 年份区间，非引用
+                    has_range = True
+                    nums.extend(range(int(a), int(b) + 1))
+            elif part.isdigit():
+                if int(part) >= YEAR_MIN:
+                    continue  # 年份，非引用
+                nums.append(int(part))
+        return nums, has_range
+
     def check(name, cond, msg=''):
         status = 'PASS' if cond else 'FAIL'
         print(f"[{status}] {name}" + (f' — {msg}' if msg and not cond else ''))
@@ -84,21 +119,57 @@ def main():
     check('R1 括号配对', allt.count('（') == allt.count('）'))
 
     # R2 摘要/关键词/字数
-    abstract = next((p.text for p in paras if p.text.startswith('摘')), '')
-    if abstract:
-        pm = re.match(r'^摘\s*要\s*[：:]', abstract)
-        plen = pm.end() if pm else 5  # "摘要："/"摘 要："/"摘要:"前缀自适应；无匹配按旧版减5兜底
-        n_abs = len(abstract) - plen
+    # 摘要识别要覆盖两种排法：①「摘要：正文」同一段；②「摘要」独立成标题、正文在下一段。
+    # 旧写法只取 startswith('摘') 的第一段，遇到②会取到标题行并按兜底减 5 算出负字数。
+    abs_body, abs_hit = '', False
+    for i, p in enumerate(paras):
+        t = p.text.strip()
+        m = re.match(r'^摘\s*要\s*[：:]?\s*(.*)$', t)
+        if not m:
+            continue
+        abs_hit = True
+        rest = m.group(1).strip()
+        if len(rest) >= 20:
+            abs_body = rest
+        else:  # 标题独立成段 → 取其后第一段有实质内容的文字
+            for q in paras[i + 1:i + 4]:
+                qt = q.text.strip()
+                if qt and not qt.startswith('关键词') and not is_ref_heading(qt):
+                    abs_body = qt
+                    break
+        break
+    n_abs = len(re.sub(r'\s', '', abs_body))
+    if abs_hit and n_abs > 0:
         check(f'R2 摘要{args.abs_min}-{args.abs_max}字',
               args.abs_min <= n_abs <= args.abs_max, f'当前{n_abs}字')
     else:
-        check('R2 存在摘要', False)
+        check('R2 存在摘要', False, '未找到「摘要」段，或摘要标题后无正文')
     kw = next((p.text for p in paras if p.text.startswith('关键词')), '')
     nkw = kw.count('；') + kw.count(';') + 1 if kw else 0
     check('R2 关键词3-5个', 3 <= nkw <= 5, f'当前{nkw}个')
     body_chars = len(re.sub(r'\s', '', allt))
     check(f'R2 总字符{args.chars_min}-{args.chars_max}',
           args.chars_min <= body_chars <= args.chars_max, f'当前{body_chars}')
+
+    # R2 英文摘要（v1.3.4 新增，提示项，不计入 FAIL、不影响退出码）
+    # 中英摘要是否逐句同步只能人工核对；脚本只做存在性与篇幅量级粗判，
+    # 用来拦住"改了中文摘要、英文摘要还是旧版"这类漏到交付的问题。
+    en_abs = ''
+    for p in paras:
+        m = re.match(r'^(?:Abstract|ABSTRACT)\s*[：:]\s*(.+)$', p.text.strip())
+        if m:
+            en_abs = m.group(1).strip()
+            break
+    if not en_abs:
+        print('[INFO] R2 英文摘要 — 未发现 Abstract 段（该刊不要求英文摘要时可忽略）')
+    else:
+        en_words = len(re.findall(r'[A-Za-z][A-Za-z\-]*', en_abs))
+        if n_abs > 0:
+            ratio = en_words / n_abs
+            note = '' if 0.35 <= ratio <= 1.5 else '  ← 篇幅量级与中文摘要明显不符，疑为旧版未同步'
+            print(f'[INFO] R2 英文摘要 — {en_words} 词 / 中文摘要 {n_abs} 字（比值 {ratio:.2f}）{note}')
+        else:
+            print(f'[INFO] R2 英文摘要 — {en_words} 词（中文摘要未识别，无法比对）')
 
     # R3 引用标注双向对应
     # 关键：cited 只能从正文区抓。若把文献表也计入，文献表自带的 [n] 会被误认成
@@ -116,19 +187,12 @@ def main():
     def parse_cite_nums(s):
         """解析 [2] / [2-4] / [2,3] / [2,3,5-7] 为编号集合。
         审稿规范要求连续引用合并标注（[2][3]→[2,3]、[2][3][4]→[2-4]）；
-        旧正则只认 [n] 与 [n-m]，遇 [2,3] 会整段漏读，造成虚引误判。"""
+        旧正则只认 [n] 与 [n-m]，遇 [2,3] 会整段漏读，造成虚引误判。
+        v1.3.4：跳过年份写法（[2016-2020]、[2020]），避免把年份当引用编号。"""
         nums = set()
-        for m in re.finditer(r'\[([\d,\-\s]+)\]', s):
-            for part in m.group(1).split(','):
-                part = part.strip()
-                if not part:
-                    continue
-                if '-' in part:
-                    a, _, b = part.partition('-')
-                    if a.strip().isdigit() and b.strip().isdigit():
-                        nums.update(range(int(a), int(b) + 1))
-                elif part.isdigit():
-                    nums.add(int(part))
+        for m in re.finditer(r'\[([\d,，\-\s]+)\]', s):
+            got, _ = _parse_inner(m.group(1))
+            nums.update(got)
         return nums
 
     cited = parse_cite_nums(body_cite_text)
@@ -154,7 +218,11 @@ def main():
         check(f'R4 表{i}行列≥2', len(t.rows) >= 2 and len(t.columns) >= 2)
 
     # R6 数字单位空格规范
-    for pat, name in [(r'\d(?:ms|mm|cm|kV|kVA|kW|MW|Pa|℃)(?![a-zA-Z])', '单位前缺空格'),
+    # v1.3.4 扩充单位表：补 km/kg/kWh/kN/MPa/Hz/dB/min（多字母或强特征单位）。
+    # 刻意不收单字母单位（m/g/t/s/h/V/A/L）：车号与型号（CRH5A、HXD3B、DC600V）会误报；
+    # 也不收中文单位（元/万元）与 %：中文惯例数字与汉字单位之间不加空格，% 另有"多空格"检查。
+    for pat, name in [(r'\d(?:ms|mm|cm|km|kg|kWh|kN|kVA|kV|kW|MW|MPa|Pa|Hz|dB|min|℃)(?![a-zA-Z])',
+                       '单位前缺空格'),
                       (r'\d %', '百分号前多空格')]:
         m = re.findall(pat, allt)
         check(f'R6 {name}', not m, str(m[:5]))
@@ -178,7 +246,10 @@ def main():
         flags = char_sup_flags(p)
         if len(flags) != len(text):
             continue
-        for m in re.finditer(r'\[\d+(?:[-,]\d+)*\]', text):
+        for m in re.finditer(r'\[([\d,，\-]+)\]', text):
+            nums, _ = _parse_inner(m.group(1))
+            if not nums:
+                continue  # 年份写法不是引用标注，不参与上标检查
             seg = flags[m.start():m.end()]
             if seg and all(seg):
                 sup_ok += 1
@@ -244,13 +315,29 @@ def main():
               f'半角误用{len(half_bad)}处: {half_bad[:3]}')
 
     # R9 文献格式统一
-    # 类型标识按 GB/T 7714-2015 识别，兼容复合标识：[Z/OL] [N/OL] [EB/OL] [J/OL] 等。
-    # （2026-12-09 修正：原正则 \[[SJZ]\] 只认单字母，会把 GB/T 7714 合法的
-    #   [Z/OL]/[N/OL]/[EB/OL] 全部误报为"缺类型标识"。）
-    TYPE_RE = re.compile(r'\[(?:[SJZMNCD]|EB)(?:/[A-Z]+)*\]')
+    # 类型标识按 GB/T 7714-2015 全集识别，兼容复合标识：[Z/OL] [N/OL] [EB/OL] [J/OL] [DB/OL] 等。
+    # （2026-12-09 修正：原正则 \[[SJZ]\] 只认单字母，会把 [Z/OL]/[N/OL]/[EB/OL] 全部误报。
+    #   v1.3.4 补全：M C N J D R S P DB CP EB A CM DS Z，报告[R]/专利[P]/数据集[DS]/数据库[DB] 不再漏判。）
+    TYPE_RE = re.compile(
+        r'\[(?:DB|CP|EB|CM|DS|M|C|N|J|D|R|S|P|A|Z)(?:/[A-Z]+)*\]')
     PURE_FILE_RE = re.compile(r'\[(?:S|Z|M)\](?!/)')
 
-    refs_list = [p.text.strip() for p in paras if re.match(r'^\[\d+\]', p.text.strip())]
+    # 文献条目只在「参考文献」标题之后的区域抓。
+    # 旧写法扫全文，正文里以 [n] 开头的段落会被当成文献条目 → 条数虚高 + 误报"缺类型标识"。
+    # 未找到文献区标题时退回全文扫描并显式告警（此时 R3 也会因文献表为空而 FAIL，不会静默放行）。
+    refs_list, has_ref_zone = [], False
+    for p in paras:
+        t = p.text.strip()
+        if is_ref_heading(t):
+            has_ref_zone = True
+            continue
+        if has_ref_zone and re.match(r'^\[\d+\]', t):
+            refs_list.append(t)
+    if not has_ref_zone:
+        refs_list = [p.text.strip() for p in paras if re.match(r'^\[\d+\]', p.text.strip())]
+        print('[WARN] R9 — 未找到「参考文献」标题行，退回全文扫描；'
+              '正文以 [n] 开头的段落可能被误当文献条目')
+
     check(f'R9 文献{args.refs_min}-{args.refs_max}条',
           args.refs_min <= len(refs_list) <= args.refs_max, f'{len(refs_list)}条')
 
@@ -259,13 +346,20 @@ def main():
              if PURE_FILE_RE.search(r) and not re.search(r'(19|20)\d{2}\.$', r)]
     check('R9 标准/文件类年份句点结尾', not non_j, str([r[:25] for r in non_j]))
 
+    # 期刊类尾部：页码范围（15-22）、单页（15）、文章号（e2022SW003385 / 109824）均可，
+    # 允许条目以 DOI 段收尾（先剥掉 DOI 再判）。
+    # 旧正则只认"数字-数字."结尾，带文章号或带 DOI 的条目必报 FAIL，
+    # 与 workflow-detail 2.5 硬规则第 5 条"文章号按核验页面抄"直接冲突（v1.3.4 修正）。
     j_bad = []
     for r in refs_list:
         if '[J]' not in r:
             continue
         body = r.split('[J]', 1)[1]
-        if not (re.search(r'[，,]\s*(19|20)\d{2}', body)
-                and re.search(r'[：:]\s*[\d]+[\-–][\d]+\s*[.．]\s*$', body)):
+        tail = re.sub(r'\s*DOI\s*[：:]\s*\S+\s*[.．]?\s*$', '', body, flags=re.I).strip()
+        has_year = re.search(r'[，,]\s*(19|20)\d{2}', body)
+        has_tail = re.search(
+            r'[：:]\s*(?:\d+\s*[\-–]\s*\d+|[A-Za-z]{0,3}\d[\w\-]*)\s*[.．]?\s*$', tail)
+        if not (has_year and has_tail):
             j_bad.append(r)
     check("R9 期刊类'年,卷(期):页.'格式", not j_bad, str([r[:35] for r in j_bad]))
 
@@ -282,8 +376,20 @@ def main():
     check('R9 电子资源类含访问日期与URL', not el_bad, str([r[:35] for r in el_bad]))
 
     # R10 标题结构连续性（1..N连续，不限定N）
-    heads = [p.text.strip() for p in paras if re.match(r'^\d+(\.\d+)?\s', p.text.strip())]
-    lvl1 = [h for h in heads if re.match(r'^\d+\s', h)]
+    # v1.3.4：只认 1–30 的编号，且编号后不得是 年/月/日/季/周/期 —— 否则"2025 年 3 月…"
+    # 这类段首数字会被当成一级标题，把序列冲成 [0, 2025, 1, 2] 而误报。
+    def is_heading(t):
+        m = re.match(r'^(\d{1,2})(?:\.\d{1,2})?\s+(\S)', t)
+        if not m:
+            return False
+        if int(m.group(1)) > 30:
+            return False
+        if m.group(2) in '年月日季周期间':
+            return False
+        return True
+
+    heads = [p.text.strip() for p in paras if is_heading(p.text.strip())]
+    lvl1 = [h for h in heads if re.match(r'^\d{1,2}\s', h)]
     nums = [int(h.split()[0]) for h in lvl1]
     expect0 = nums == [0] + list(range(1, len(nums)))
     check('R10 一级标题连续', (nums == list(range(1, len(nums) + 1)) or expect0) and len(nums) >= 3,
@@ -311,23 +417,12 @@ def main():
     # 不连续序号（如 [1,3,5]）按 GB/T 7714 保留逗号列举，不强制改范围。
     # 正文区检测：既抓相邻独立标注 [1][2]，也查单个标注组内部写法是否合规。
     def parse_group(inner):
-        nums, has_range = [], False
-        for part in re.split(r'[,，]', inner):
-            part = part.strip()
-            if not part:
-                continue
-            if '-' in part:
-                has_range = True
-                a, _, b = part.partition('-')
-                a, b = a.strip(), b.strip()
-                if a.isdigit() and b.isdigit():
-                    nums.extend(range(int(a), int(b) + 1))
-            elif part.isdigit():
-                nums.append(int(part))
-        return nums, has_range
+        return _parse_inner(inner)
 
     r16_bad = []
-    adj_cites = re.findall(r'\[\d+\]\s*\[\d+\]', body_cite_text)
+    adj_pairs = re.findall(r'\[(\d+)\]\s*\[(\d+)\]', body_cite_text)
+    adj_cites = [f'[{a}][{b}]' for a, b in adj_pairs
+                 if int(a) < YEAR_MIN and int(b) < YEAR_MIN]
     if adj_cites:
         r16_bad.append(f'相邻独立标注{adj_cites[:3]}（应合并）')
     for m in re.finditer(r'\[([\d,，\-]+)\]', body_cite_text):
