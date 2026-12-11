@@ -1,6 +1,6 @@
 ---
 name: journal-submit
-version: 1.3.2
+version: 1.3.3
 description: 通用期刊投稿成稿技能。当作者提供作者信息与目标期刊名，需要从零完成一篇投稿稿件（研究价值论证、期刊调研、范文拆解、定题、写作、质检、投稿跟踪）时使用。含前置学术价值论证闸门，专门拦截"学术性较低"类初审退稿；含语体纪律与降 AIGC 改写后复验，拦截"口语化严重"与"摘要缺四要素"类退稿；含文献来源台账，逐条核验参考文献真伪，拦截查无此文的幻觉引用。适用于任意中文期刊，不绑定特定期刊；若目标期刊另有专用技能，改用该专用技能。触发词：投稿、写稿投稿、期刊投稿、成稿流程、给期刊写稿、投稿全流程。
 agent_created: true
 ---
@@ -68,6 +68,7 @@ agent_created: true
 | 文件 | 何时读 |
 |---|---|
 | `references/workflow-detail.md` | Gate 0 价值论证、Gate 1 判定、Gate 2 调研操作、各闸门细则 |
+| `references/cqvip-extraction.md` | Gate 2 从维普抓题录/摘要/参考文献著录时；判断"数据不存在"还是"没读到"之前 |
 | `references/templates.md` | Gate 0 自陈表（模板 G）、Gate 2 建清单与文献台账（模板 A/B/C/C2/H）、Gate 3 拆解、Gate 4 预检 |
 | `references/quality-control.md` | Gate 6 质检全流程、学术性通读、降 AIGC 分支 |
 | `references/multi-agent.md` | 决定是否启用多智能体、如何编排时 |

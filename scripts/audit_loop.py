@@ -244,12 +244,21 @@ def main():
               f'半角误用{len(half_bad)}处: {half_bad[:3]}')
 
     # R9 文献格式统一
+    # 类型标识按 GB/T 7714-2015 识别，兼容复合标识：[Z/OL] [N/OL] [EB/OL] [J/OL] 等。
+    # （2026-12-09 修正：原正则 \[[SJZ]\] 只认单字母，会把 GB/T 7714 合法的
+    #   [Z/OL]/[N/OL]/[EB/OL] 全部误报为"缺类型标识"。）
+    TYPE_RE = re.compile(r'\[(?:[SJZMNCD]|EB)(?:/[A-Z]+)*\]')
+    PURE_FILE_RE = re.compile(r'\[(?:S|Z|M)\](?!/)')
+
     refs_list = [p.text.strip() for p in paras if re.match(r'^\[\d+\]', p.text.strip())]
     check(f'R9 文献{args.refs_min}-{args.refs_max}条',
           args.refs_min <= len(refs_list) <= args.refs_max, f'{len(refs_list)}条')
+
+    # 标准/文件类（纯 [S]/[Z]/[M]，非电子资源形式）须以"年份."结尾
     non_j = [r for r in refs_list
-             if re.search(r'\[[SZM]\]', r) and not re.search(r'(19|20)\d{2}\.$', r)]
+             if PURE_FILE_RE.search(r) and not re.search(r'(19|20)\d{2}\.$', r)]
     check('R9 标准/文件类年份句点结尾', not non_j, str([r[:25] for r in non_j]))
+
     j_bad = []
     for r in refs_list:
         if '[J]' not in r:
@@ -259,8 +268,18 @@ def main():
                 and re.search(r'[：:]\s*[\d]+[\-–][\d]+\s*[.．]\s*$', body)):
             j_bad.append(r)
     check("R9 期刊类'年,卷(期):页.'格式", not j_bad, str([r[:35] for r in j_bad]))
-    no_type = [r for r in refs_list if not re.search(r'\[[SJZ]\]', r)]
+
+    no_type = [r for r in refs_list if not TYPE_RE.search(r)]
     check('R9 文献类型标识', not no_type, str([r[:25] for r in no_type]))
+
+    # 电子资源类（复合标识含 /OL）须带可核访问日期与 URL
+    el_bad = []
+    for r in refs_list:
+        if not re.search(r'\[[A-Z]+/OL\]', r):
+            continue
+        if not (re.search(r'\[\d{4}-\d{2}-\d{2}\]', r) and re.search(r'https?://', r)):
+            el_bad.append(r)
+    check('R9 电子资源类含访问日期与URL', not el_bad, str([r[:35] for r in el_bad]))
 
     # R10 标题结构连续性（1..N连续，不限定N）
     heads = [p.text.strip() for p in paras if re.match(r'^\d+(\.\d+)?\s', p.text.strip())]
