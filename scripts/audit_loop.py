@@ -53,6 +53,18 @@ v1.3.6 修正（同源缺陷：各检查各写字面正则，合法变体被整�
       旧版空集比较会让两个方向都静默 PASS；
   非规范写法（全角括号/小写类型/括号内空格/非半角连接符）统一打 [INFO]，
       判定合法、不计入 FAIL、不影响退出码，17 类口径不变。
+
+v1.3.7 修正（v1.3.6 复检发现的回归与既有问题）：
+  R9 类型标识加位置约束 —— v1.3.6 放宽形态后 TYPE_RE/PURE_FILE_RE/J_TYPE_RE/ELEC_RE
+      都是全文 search，条目里任意位置的 [s]/[a]/[ j ]/[n]/[p] 被当成类型标识。
+      实测同一份稿 v1.3.5 正确报"缺类型标识"，v1.3.6 漏检放行，同时多出两条误报。
+      现要求标识后必须紧跟句点或 //（GB/T 7714 类型标识紧跟题名、以句点收尾）；
+  R19 统计范围补"标题独立成段" —— 旧版只认带冒号的 Abstract，独立成段时英文摘要
+      被计入中文正文分母，实测稀释 235 字、密度腰斩；
+  R2 关键词改用正则 —— 旧版只认 startswith('关键词')，"关 键 词："识别为 0 个；
+  R10 补无空格标题写法 —— "1.引言""2、框架"旧版整条漏读，一级标题序列残缺误报；
+  R7/R14 改用 iter_inner_content 遍历 —— 旧版只走 p.runs，标注包在超链接里时
+      文本与标志长度不一致而整段跳过，与 R3（用 p.text）口径不一。
 """
 import re
 import sys
@@ -111,20 +123,27 @@ def main():
     CITE_ADJ_RE = re.compile(BR_L + r'(\d+)' + BR_R + r'\s*' + BR_L + r'(\d+)' + BR_R)
     # 文献条目起始序号：[1] / ［1］ / [ 1 ]
     ENTRY_RE = re.compile(r'^\s*' + BR_L + r'\s*(\d+)\s*' + BR_R)
-    # 类型标识（GB/T 7714-2015 全集 + 复合载体标识），大小写与括号内空格均认
+    # 访问日期 [YYYY-MM-DD]，括号全角半角均认
+    ACCESS_DATE_RE = re.compile(BR_L + r'\s*\d{4}-\d{2}-\d{2}\s*' + BR_R)
+
+    # v1.3.7：类型标识必须带"位置约束"。
+    # v1.3.6 放宽形态后，这几个正则都是全文 search，条目里任意位置的方括号内容
+    # （如"参见 [s] 条款""样本量 [n] 为 120""详见 [p] 页"）都会被当成类型标识 ——
+    # 实测同一份稿：v1.3.5 正确报"缺类型标识"，v1.3.6 漏检放行，同时 [s] 命中
+    # PURE_FILE_RE、[ j ] 命中 J_TYPE_RE 又凭空多出两条误报。
+    # GB/T 7714 的类型标识紧跟题名、以句点或 // 收尾，据此加后置约束。
+    TYPE_TAIL = r'(?=\s*[.．]|//)'
     TYPE_RE = re.compile(
         BR_L + r'\s*(?:DB|CP|EB|CM|DS|M|C|N|J|D|R|S|P|A|Z)'
-        r'(?:\s*/\s*[A-Z]+)*\s*' + BR_R, re.I)
+        r'(?:\s*/\s*[A-Z]+)*\s*' + BR_R + TYPE_TAIL, re.I)
     # 纯 [S]/[Z]/[M]（后面紧跟右括号，不含 /OL 等载体标识）
-    PURE_FILE_RE = re.compile(BR_L + r'\s*(?:S|Z|M)\s*' + BR_R, re.I)
+    PURE_FILE_RE = re.compile(BR_L + r'\s*(?:S|Z|M)\s*' + BR_R + TYPE_TAIL, re.I)
     # 期刊类标识：[J] / [J/OL] / [J / OL]
-    J_TYPE_RE = re.compile(BR_L + r'\s*J(?:\s*/\s*[A-Z]+)*\s*' + BR_R, re.I)
+    J_TYPE_RE = re.compile(BR_L + r'\s*J(?:\s*/\s*[A-Z]+)*\s*' + BR_R + TYPE_TAIL, re.I)
     # 电子资源标识：含 /OL 载体
     ELEC_RE = re.compile(
         BR_L + r'\s*(?:DB|CP|EB|CM|DS|M|C|N|J|D|R|S|P|A|Z)'
-        r'(?:\s*/\s*[A-Z]+)*\s*/\s*OL\s*' + BR_R, re.I)
-    # 访问日期 [YYYY-MM-DD]，括号全角半角均认
-    ACCESS_DATE_RE = re.compile(BR_L + r'\s*\d{4}-\d{2}-\d{2}\s*' + BR_R)
+        r'(?:\s*/\s*[A-Z]+)*\s*/\s*OL\s*' + BR_R + TYPE_TAIL, re.I)
 
     def _parse_inner(inner):
         """解析标注内部编号，返回 (编号列表, 是否含范围写法)。跳过年份写法。"""
@@ -187,7 +206,8 @@ def main():
               args.abs_min <= n_abs <= args.abs_max, f'当前{n_abs}字')
     else:
         check('R2 存在摘要', False, '未找到「摘要」段，或摘要标题后无正文')
-    kw = next((p.text for p in paras if p.text.startswith('关键词')), '')
+    kw = next((p.text for p in paras
+               if re.match(r'^关\s*键\s*词\s*[：:]', p.text.strip())), '')
     nkw = kw.count('；') + kw.count(';') + 1 if kw else 0
     check('R2 关键词3-5个', 3 <= nkw <= 5, f'当前{nkw}个')
     body_chars = len(re.sub(r'\s', '', allt))
@@ -291,9 +311,20 @@ def main():
     # R7 引用标注上标渲染（仅正文区；文献条目编号不算）
     # 兼容引用与正文混排在同一 run、或 [n] 被切成多个 run 的情况：
     # 逐 run 展开成「字符→是否上标」的标志串，再按 [n] 在段中的位置取对应标志。
+    # v1.3.7：改用 iter_inner_content 遍历 —— 旧版只走 p.runs，标注被包在超链接里时
+    #   （如引用链接到 DOI）文本与标志长度不一致而整段跳过，R3 用 p.text 却能读到，
+    #   两处口径不一，R7 会报"未识别到任何引用标注"并把原因指向全角括号。
+    def iter_runs(p):
+        for item in p.iter_inner_content():
+            if hasattr(item, 'runs'):
+                for r in item.runs:
+                    yield r
+            else:
+                yield item
+
     def char_sup_flags(p):
         flags = []
-        for r in p.runs:
+        for r in iter_runs(p):
             flags.extend([bool(r.font.superscript)] * len(r.text or ''))
         return flags
 
@@ -303,7 +334,7 @@ def main():
             in_refs_zone = True
         if in_refs_zone:
             continue
-        text = ''.join(r.text or '' for r in p.runs)
+        text = ''.join(r.text or '' for r in iter_runs(p))
         flags = char_sup_flags(p)
         if len(flags) != len(text):
             continue
@@ -319,7 +350,7 @@ def main():
     # v1.3.6：漏读与"真的没上标"必须区分开，否则使用者会去查格式而查不出原因
     if sup_ok == 0 and sup_bad == 0:
         check('R7 引用标注上标渲染', False,
-              '未识别到任何引用标注（标注可能用了全角括号等非常规写法），无法判断上标渲染')
+              '未识别到任何引用标注（标注可能用了全角括号等非常规写法，或正文区为空），无法判断上标渲染')
     else:
         check('R7 引用标注上标渲染', sup_bad == 0 and sup_ok >= args.min_cites,
               f'上标{sup_ok}个, 非上标{sup_bad}个')
@@ -340,7 +371,7 @@ def main():
         if not ENTRY_RE.match(p.text.strip()):
             continue
         ref_entries += 1
-        text = ''.join(r.text or '' for r in p.runs)
+        text = ''.join(r.text or '' for r in iter_runs(p))
         flags = char_sup_flags(p)
         m = ENTRY_RE.match(text)
         if m and len(flags) == len(text) and any(flags[m.start():m.end()]):
@@ -490,19 +521,33 @@ def main():
     # R10 标题结构连续性（1..N连续，不限定N）
     # v1.3.4：只认 1–30 的编号，且编号后不得是 年/月/日/季/周/期 —— 否则"2025 年 3 月…"
     # 这类段首数字会被当成一级标题，把序列冲成 [0, 2025, 1, 2] 而误报。
-    def is_heading(t):
-        m = re.match(r'^(\d{1,2})(?:\.\d{1,2})?\s+(\S)', t)
+    def heading_match(t):
+        """返回标题匹配对象；非标题返回 None。
+        v1.3.7：补「1.引言」「1．引言」「2、框架」这类无空格写法。
+        旧版要求编号后必须是空白，"1.引言"/"2、框架"整条漏读 → 一级标题序列残缺误报。
+        (?!\d) 排除 "2 020 年" 这类数字串被拆开误认。
+        """
+        m = re.match(r'^(\d{1,2})(?:\.\d{1,2})?(?:\s+|[.．、]\s*)(?!\d)(\S)', t)
         if not m:
-            return False
+            return None
         if int(m.group(1)) > 30:
-            return False
+            return None
         if m.group(2) in '年月日季周期间':
-            return False
-        return True
+            return None
+        return m
 
-    heads = [p.text.strip() for p in paras if is_heading(p.text.strip())]
-    lvl1 = [h for h in heads if re.match(r'^\d{1,2}\s', h)]
-    nums = [int(h.split()[0]) for h in lvl1]
+    # 一级标题 = 编号后无小数部分（"1 引言""1.引言""2、框架"）；
+    # "1.1 概述" 属二级，不参与一级序列连续性。
+    # 旧版 lvl1 用字面 ^\d{1,2}\s 过滤、h.split()[0] 取号，无空格写法在第二道过滤又被丢掉。
+    nums = []
+    for p in paras:
+        t = p.text.strip()
+        hm = heading_match(t)
+        if hm is None:
+            continue
+        if re.match(r'^\d{1,2}\.\d', t):
+            continue  # 二级标题
+        nums.append(int(hm.group(1)))
     expect0 = nums == [0] + list(range(1, len(nums)))
     check('R10 一级标题连续', (nums == list(range(1, len(nums) + 1)) or expect0) and len(nums) >= 3,
           f'{nums}')
@@ -646,12 +691,17 @@ def main():
         ('要算账/要算进', r'(?<!需)要算(?:账|进|清)'), ('得算', r'得算(?!法)'),
     ]
     # 统计范围：中文正文区（参考文献之前、英文摘要之前），表格文本不计入以免稀释
+    # v1.3.7：终止条件补"标题独立成段"的排法 —— 旧版只认带冒号的 Abstract，
+    #   Abstract 独立成段时英文摘要被计入中文正文分母，实测一份稿计入 443 字、
+    #   仅中文段 208 字，英文稀释 235 字，密度直接腰斩（v1.3.5 已在 R2 侧支持该排法）。
     cn_body_parts = []
     for p in paras:
         t = p.text.strip()
         if is_ref_heading(t):
             break
-        if re.match(r'^(Title|Abstract|Keywords|Key\s*words)\s*[：:]', t):
+        if re.match(r'^(Title|Abstract|ABSTRACT|Keywords|Key\s*words)\s*[：:]', t):
+            break
+        if re.match(r'^(?:Title|Abstract|ABSTRACT|Keywords|Key\s*words)\s*[.．]?\s*$', t):
             break
         cn_body_parts.append(t)
     cn_body = '\n'.join(cn_body_parts)
