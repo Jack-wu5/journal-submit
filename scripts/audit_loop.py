@@ -41,6 +41,18 @@ v1.3.5 修正（v1.3.4 反向验证时发现的两处边界）：
       避免把正文里以 Abstract 开头的句子误判成摘要；
   R9 页码区间连接符放宽到 － — ~ ～（旧版只认 - 与 –，15～22 会被误报"缺页码"），
       放宽后非半角连接符另打 [INFO] 提示，不计入 FAIL、不影响退出码。
+
+v1.3.6 修正（同源缺陷：各检查各写字面正则，合法变体被整条跳过）：
+  方括号形态统一归一 —— 半角 [ ] 与全角 ［ ］、类型字母大小写、括号内空格、
+      引用组内的非半角连接符/顿号，一律先识别为同一形态再判定；
+  R9 期刊类改用 J_TYPE_RE 认复合标识（旧版字面 '[J]' 使 [J/OL] 整条跳过，
+      同样格式错误写成 [J] 报 FAIL、写成 [J/OL] 却全 PASS）；
+  R3/R7/R16 共用 CITE_GROUP_RE（旧版 R3 含 \s、R7/R16 不含，[1, 2] 被 R7/R16 漏读，
+      漏读被呈现成"上标 0 个"）；
+  R3 新增「引用标注可识别」子检查 —— 正文与文献表均解析不到编号时显式 FAIL，
+      旧版空集比较会让两个方向都静默 PASS；
+  非规范写法（全角括号/小写类型/括号内空格/非半角连接符）统一打 [INFO]，
+      判定合法、不计入 FAIL、不影响退出码，17 类口径不变。
 """
 import re
 import sys
@@ -88,21 +100,46 @@ def main():
     # 引用序号通常 < 100，年份写法若被当成引用，会连锁造成 R3「缺文献」、R7「漏上标」误报。
     YEAR_MIN = 1900
 
+    # v1.3.6：方括号形态统一归一。
+    # 旧版各检查各写字面正则，只认半角 [ ]、大写类型字母、括号内无空格，
+    # 遇到 ［1］、[j]、[J/OL ]、[1, 2] 这类合法变体就整条跳过 —— 同一处格式错误
+    # 换个写法就能蒙混过关。这里把形态差异收敛到一处，判定口径保持不变。
+    BR_L, BR_R = r'[\[［]', r'[\]］]'
+    # 引用标注组：[1] / [1,2] / [1，2] / [1、2] / [1-3] / [1 - 3]，半角全角括号均认
+    CITE_GROUP_RE = re.compile(BR_L + r'([\d,，、\-－–—\s]+)' + BR_R)
+    # 相邻独立标注：[1][2]（R16 合并规范用）
+    CITE_ADJ_RE = re.compile(BR_L + r'(\d+)' + BR_R + r'\s*' + BR_L + r'(\d+)' + BR_R)
+    # 文献条目起始序号：[1] / ［1］ / [ 1 ]
+    ENTRY_RE = re.compile(r'^\s*' + BR_L + r'\s*(\d+)\s*' + BR_R)
+    # 类型标识（GB/T 7714-2015 全集 + 复合载体标识），大小写与括号内空格均认
+    TYPE_RE = re.compile(
+        BR_L + r'\s*(?:DB|CP|EB|CM|DS|M|C|N|J|D|R|S|P|A|Z)'
+        r'(?:\s*/\s*[A-Z]+)*\s*' + BR_R, re.I)
+    # 纯 [S]/[Z]/[M]（后面紧跟右括号，不含 /OL 等载体标识）
+    PURE_FILE_RE = re.compile(BR_L + r'\s*(?:S|Z|M)\s*' + BR_R, re.I)
+    # 期刊类标识：[J] / [J/OL] / [J / OL]
+    J_TYPE_RE = re.compile(BR_L + r'\s*J(?:\s*/\s*[A-Z]+)*\s*' + BR_R, re.I)
+    # 电子资源标识：含 /OL 载体
+    ELEC_RE = re.compile(
+        BR_L + r'\s*(?:DB|CP|EB|CM|DS|M|C|N|J|D|R|S|P|A|Z)'
+        r'(?:\s*/\s*[A-Z]+)*\s*/\s*OL\s*' + BR_R, re.I)
+    # 访问日期 [YYYY-MM-DD]，括号全角半角均认
+    ACCESS_DATE_RE = re.compile(BR_L + r'\s*\d{4}-\d{2}-\d{2}\s*' + BR_R)
+
     def _parse_inner(inner):
         """解析标注内部编号，返回 (编号列表, 是否含范围写法)。跳过年份写法。"""
         nums, has_range = [], False
-        for part in re.split(r'[,，]', inner):
+        for part in re.split(r'[,，、]', inner):
             part = part.strip()
             if not part:
                 continue
-            if '-' in part:
-                a, _, b = part.partition('-')
-                a, b = a.strip(), b.strip()
-                if a.isdigit() and b.isdigit():
-                    if int(a) >= YEAR_MIN or int(b) >= YEAR_MIN:
-                        continue  # 年份区间，非引用
-                    has_range = True
-                    nums.extend(range(int(a), int(b) + 1))
+            rng = re.match(r'^(\d+)\s*[\-－–—]\s*(\d+)$', part)
+            if rng:
+                a, b = rng.group(1), rng.group(2)
+                if int(a) >= YEAR_MIN or int(b) >= YEAR_MIN:
+                    continue  # 年份区间，非引用
+                has_range = True
+                nums.extend(range(int(a), int(b) + 1))
             elif part.isdigit():
                 if int(part) >= YEAR_MIN:
                     continue  # 年份，非引用
@@ -205,9 +242,11 @@ def main():
         """解析 [2] / [2-4] / [2,3] / [2,3,5-7] 为编号集合。
         审稿规范要求连续引用合并标注（[2][3]→[2,3]、[2][3][4]→[2-4]）；
         旧正则只认 [n] 与 [n-m]，遇 [2,3] 会整段漏读，造成虚引误判。
-        v1.3.4：跳过年份写法（[2016-2020]、[2020]），避免把年份当引用编号。"""
+        v1.3.4：跳过年份写法（[2016-2020]、[2020]），避免把年份当引用编号。
+        v1.3.6：改用 CITE_GROUP_RE，与 R7/R16 共用同一形态口径
+                （旧版 R3 含 \s、R7/R16 不含，[1, 2] 会被后两者漏读）。"""
         nums = set()
-        for m in re.finditer(r'\[([\d,，\-\s]+)\]', s):
+        for m in CITE_GROUP_RE.finditer(s):
             got, _ = _parse_inner(m.group(1))
             nums.update(got)
         return nums
@@ -219,9 +258,14 @@ def main():
             in_refs = True
             continue
         if in_refs:
-            m = re.match(r'\[(\d+)\]', p.text.strip())
+            m = ENTRY_RE.match(p.text.strip())
             if m:
                 refnums.add(int(m.group(1)))
+    # v1.3.6 新增：两侧都解析不到编号时，两个方向的子集比较都是空集比较 → 静默 PASS。
+    # 全角括号/异常写法会让 R3 整条失效而不报错，故显式拦住。
+    check('R3 引用标注可识别', bool(cited) or bool(refnums),
+          '正文与文献表均未解析到任何引用编号（R3 双向检查实际未生效）；'
+          '若使用全角 ［］ 等非常规写法，请改为半角 [ ]')
     check('R3 正文引用⊆文献表', cited <= refnums, f'缺文献: {sorted(cited - refnums)}')
     check('R3 文献表⊆正文引用', refnums <= cited, f'未被引用: {sorted(refnums - cited)}')
     check('R3 文献编号连续', sorted(refnums) == list(range(1, len(refnums) + 1)),
@@ -263,7 +307,7 @@ def main():
         flags = char_sup_flags(p)
         if len(flags) != len(text):
             continue
-        for m in re.finditer(r'\[([\d,，\-]+)\]', text):
+        for m in CITE_GROUP_RE.finditer(text):
             nums, _ = _parse_inner(m.group(1))
             if not nums:
                 continue  # 年份写法不是引用标注，不参与上标检查
@@ -272,8 +316,13 @@ def main():
                 sup_ok += 1
             else:
                 sup_bad += 1
-    check('R7 引用标注上标渲染', sup_bad == 0 and sup_ok >= args.min_cites,
-          f'上标{sup_ok}个, 非上标{sup_bad}个')
+    # v1.3.6：漏读与"真的没上标"必须区分开，否则使用者会去查格式而查不出原因
+    if sup_ok == 0 and sup_bad == 0:
+        check('R7 引用标注上标渲染', False,
+              '未识别到任何引用标注（标注可能用了全角括号等非常规写法），无法判断上标渲染')
+    else:
+        check('R7 引用标注上标渲染', sup_bad == 0 and sup_ok >= args.min_cites,
+              f'上标{sup_ok}个, 非上标{sup_bad}个')
 
     # R14 文献表序号不得上标（2026-11-23 踩坑固化）
     # R7 故意跳过文献区，但若生成脚本用同一函数处理正文与文献表，会把 [n] 一并转上标，
@@ -288,12 +337,12 @@ def main():
             continue
         if not in_refs_zone:
             continue
-        if not re.match(r'^\[\d+\]', p.text.strip()):
+        if not ENTRY_RE.match(p.text.strip()):
             continue
         ref_entries += 1
         text = ''.join(r.text or '' for r in p.runs)
         flags = char_sup_flags(p)
-        m = re.match(r'\[\d+\]', text)
+        m = ENTRY_RE.match(text)
         if m and len(flags) == len(text) and any(flags[m.start():m.end()]):
             ref_super_bad += 1
     check('R14 文献表序号非上标', ref_super_bad == 0,
@@ -334,10 +383,10 @@ def main():
     # R9 文献格式统一
     # 类型标识按 GB/T 7714-2015 全集识别，兼容复合标识：[Z/OL] [N/OL] [EB/OL] [J/OL] [DB/OL] 等。
     # （2026-12-09 修正：原正则 \[[SJZ]\] 只认单字母，会把 [Z/OL]/[N/OL]/[EB/OL] 全部误报。
-    #   v1.3.4 补全：M C N J D R S P DB CP EB A CM DS Z，报告[R]/专利[P]/数据集[DS]/数据库[DB] 不再漏判。）
-    TYPE_RE = re.compile(
-        r'\[(?:DB|CP|EB|CM|DS|M|C|N|J|D|R|S|P|A|Z)(?:/[A-Z]+)*\]')
-    PURE_FILE_RE = re.compile(r'\[(?:S|Z|M)\](?!/)')
+    #   v1.3.4 补全：M C N J D R S P DB CP EB A CM DS Z，报告[R]/专利[P]/数据集[DS]/数据库[DB] 不再漏判。
+    #   v1.3.6：TYPE_RE / PURE_FILE_RE / J_TYPE_RE / ELEC_RE 上移为全局共用，
+    #   并兼容全角括号、类型字母大小写、括号内空格 —— 旧版只认半角大写无空格，
+    #   [j]、［J/OL］、[J/OL ] 会整条跳过检查。）
 
     # 文献条目只在「参考文献」标题之后的区域抓。
     # 旧写法扫全文，正文里以 [n] 开头的段落会被当成文献条目 → 条数虚高 + 误报"缺类型标识"。
@@ -348,10 +397,10 @@ def main():
         if is_ref_heading(t):
             has_ref_zone = True
             continue
-        if has_ref_zone and re.match(r'^\[\d+\]', t):
+        if has_ref_zone and ENTRY_RE.match(t):
             refs_list.append(t)
     if not has_ref_zone:
-        refs_list = [p.text.strip() for p in paras if re.match(r'^\[\d+\]', p.text.strip())]
+        refs_list = [p.text.strip() for p in paras if ENTRY_RE.match(p.text.strip())]
         print('[WARN] R9 — 未找到「参考文献」标题行，退回全文扫描；'
               '正文以 [n] 开头的段落可能被误当文献条目')
 
@@ -371,12 +420,20 @@ def main():
     #   旧版只认 - 与 –，中文稿件里 15～22 这类写法会被误报为"缺页码"。
     #   放宽后不静默放行：非半角连接符另打 [INFO] 提示（GB/T 7714 规定用半角 '-'），
     #   判定合法、不计入 FAIL、不影响退出码。
+    # v1.3.6：判定改用 J_TYPE_RE 认复合标识 —— 旧版字面 '[J]' 不含于 '[J/OL]'，
+    #   整类条目被跳过：同样格式错误写成 [J] 报 FAIL，写成 [J/OL] 却全 PASS（实测复现）。
     j_bad = []
     for r in refs_list:
-        if '[J]' not in r:
+        mj = J_TYPE_RE.search(r)
+        if not mj:
             continue
-        body = r.split('[J]', 1)[1]
+        body = r[mj.end():]
         tail = re.sub(r'\s*DOI\s*[：:]\s*\S+\s*[.．]?\s*$', '', body, flags=re.I).strip()
+        # v1.3.6：电子资源条目尾部带 URL 与访问日期，先剥掉再判页码。
+        # 旧版 [J/OL] 整条被跳过所以没暴露；纳入检查后若不剥，合规条目会被误报"缺页码"。
+        tail = re.sub(r'\s*https?://\S+\s*[.．]?\s*$', '', tail, flags=re.I).strip()
+        tail = ACCESS_DATE_RE.sub('', tail)
+        tail = re.sub(r'\s*[.．]\s*$', '', tail).strip()
         has_year = re.search(r'[，,]\s*(19|20)\d{2}', body)
         has_tail = re.search(
             r'[：:]\s*(?:\d+\s*[\-–－—~～]\s*\d+|[A-Za-z]{0,3}\d[\w\-]*)\s*[.．]?\s*$', tail)
@@ -398,11 +455,37 @@ def main():
     # 电子资源类（复合标识含 /OL）须带可核访问日期与 URL
     el_bad = []
     for r in refs_list:
-        if not re.search(r'\[[A-Z]+/OL\]', r):
+        if not ELEC_RE.search(r):
             continue
-        if not (re.search(r'\[\d{4}-\d{2}-\d{2}\]', r) and re.search(r'https?://', r)):
+        if not (ACCESS_DATE_RE.search(r) and re.search(r'https?://', r)):
             el_bad.append(r)
     check('R9 电子资源类含访问日期与URL', not el_bad, str([r[:35] for r in el_bad]))
+
+    # 非规范书写形态提示（v1.3.6，提示项，不计入 FAIL、不影响退出码）
+    # v1.3.6 把全角括号/小写类型字母/括号内空格纳入识别，但"能识别"不等于"符合规范"：
+    # GB/T 7714 要求半角方括号、大写类型字母、括号内无空格。放宽而不留信号，
+    # 等于把真问题一起放走，故统一在此提示，由作者按目标刊例核对后统一。
+    form_bad = []
+    for r in refs_list:
+        kinds = []
+        if re.search(r'[［］]', r):
+            kinds.append('全角括号')
+        for tm in re.finditer(BR_L + r'([^］\]]{0,20})' + BR_R, r):
+            inner = tm.group(1)
+            if not re.search(r'[\dA-Za-z]', inner):
+                continue
+            if re.search(r'^\s|\s$|\s{2,}', inner):
+                kinds.append('括号内空格')
+            letters = re.sub(r'[^A-Za-z]', '', inner)
+            if letters and letters != letters.upper():
+                kinds.append('类型字母小写')
+        if kinds:
+            form_bad.append((sorted(set(kinds)), r[:40]))
+    if form_bad:
+        print(f'[INFO] R9 书写形态 — {len(form_bad)} 条文献使用非规范写法'
+              f'（{"、".join(sorted({k for ks, _ in form_bad for k in ks}))}），'
+              f'如 {form_bad[0][1]}；GB/T 7714 要求半角 [ ]、大写类型字母、括号内无空格，'
+              f'按目标刊例核对后统一；不计入 FAIL')
 
     # R10 标题结构连续性（1..N连续，不限定N）
     # v1.3.4：只认 1–30 的编号，且编号后不得是 年/月/日/季/周/期 —— 否则"2025 年 3 月…"
@@ -449,12 +532,14 @@ def main():
         return _parse_inner(inner)
 
     r16_bad = []
-    adj_pairs = re.findall(r'\[(\d+)\]\s*\[(\d+)\]', body_cite_text)
+    adj_pairs = CITE_ADJ_RE.findall(body_cite_text)
     adj_cites = [f'[{a}][{b}]' for a, b in adj_pairs
                  if int(a) < YEAR_MIN and int(b) < YEAR_MIN]
     if adj_cites:
         r16_bad.append(f'相邻独立标注{adj_cites[:3]}（应合并）')
-    for m in re.finditer(r'\[([\d,，\-]+)\]', body_cite_text):
+    # v1.3.6：改用 CITE_GROUP_RE，与 R3/R7 同口径。
+    # 旧版用 \[([\d,，\-]+)\] 不含 \s，[1, 2] 整组漏读 → 同一规则两种写法待遇不同。
+    for m in CITE_GROUP_RE.finditer(body_cite_text):
         nums, has_range = parse_group(m.group(1))
         if len(nums) < 2:
             continue
