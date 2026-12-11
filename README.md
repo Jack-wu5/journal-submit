@@ -56,6 +56,7 @@ python scripts/audit_loop.py 稿件.docx \
 | 组件 | 用途 |
 |---|---|
 | Python 3.x + python-docx | audit_loop.py |
+| Python 3.x + python-docx | tests/regression.py |
 
 ## 学术诚信声明
 
