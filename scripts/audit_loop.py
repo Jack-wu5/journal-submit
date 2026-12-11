@@ -35,6 +35,12 @@ v1.3.4 修正（均为实测复现的误报/漏检）：
   R9 类型标识补全 GB/T 7714-2015 全集（[R]/[P]/[DB]/[CP]/[A]/[CM]/[DS]）；
   R9 期刊类尾部接受文章号与 DOI 收尾（旧版只认"数字-数字."，与 2.5 硬规则第 5 条冲突）；
   R10 只认 1–30 的编号且编号后非年月日季周期（旧版把"2025 年 3 月…"当一级标题）。
+
+v1.3.5 修正（v1.3.4 反向验证时发现的两处边界）：
+  R2 英文摘要补"Abstract 标题独立成段"的排法；只认同行带冒号或整段只有标题两种形态，
+      避免把正文里以 Abstract 开头的句子误判成摘要；
+  R9 页码区间连接符放宽到 － — ~ ～（旧版只认 - 与 –，15～22 会被误报"缺页码"），
+      放宽后非半角连接符另打 [INFO] 提示，不计入 FAIL、不影响退出码。
 """
 import re
 import sys
@@ -154,11 +160,22 @@ def main():
     # R2 英文摘要（v1.3.4 新增，提示项，不计入 FAIL、不影响退出码）
     # 中英摘要是否逐句同步只能人工核对；脚本只做存在性与篇幅量级粗判，
     # 用来拦住"改了中文摘要、英文摘要还是旧版"这类漏到交付的问题。
+    # v1.3.5：补"Abstract 标题独立成段"的排法（与中文摘要同一坑）。
+    # 只认两种形态，避免把正文里以 Abstract 开头的句子误判成摘要：
+    #   A 同行且带冒号；B 整段只有标题（可带句点），正文在下一段。
     en_abs = ''
-    for p in paras:
-        m = re.match(r'^(?:Abstract|ABSTRACT)\s*[：:]\s*(.+)$', p.text.strip())
-        if m:
-            en_abs = m.group(1).strip()
+    for i, p in enumerate(paras):
+        t = p.text.strip()
+        m_inline = re.match(r'^(?:Abstract|ABSTRACT)\s*[：:]\s*(.+)$', t)
+        if m_inline:
+            en_abs = m_inline.group(1).strip()
+            break
+        if re.match(r'^(?:Abstract|ABSTRACT)\s*[.．]?\s*$', t):
+            for q in paras[i + 1:i + 4]:
+                qt = q.text.strip()
+                if qt and not re.match(r'^Key\s*words', qt, re.I) and not is_ref_heading(qt):
+                    en_abs = qt
+                    break
             break
     if not en_abs:
         print('[INFO] R2 英文摘要 — 未发现 Abstract 段（该刊不要求英文摘要时可忽略）')
@@ -350,6 +367,10 @@ def main():
     # 允许条目以 DOI 段收尾（先剥掉 DOI 再判）。
     # 旧正则只认"数字-数字."结尾，带文章号或带 DOI 的条目必报 FAIL，
     # 与 workflow-detail 2.5 硬规则第 5 条"文章号按核验页面抄"直接冲突（v1.3.4 修正）。
+    # v1.3.5：页码区间连接符放宽到全角连字符/破折号/波浪号（－ — ~ ～），
+    #   旧版只认 - 与 –，中文稿件里 15～22 这类写法会被误报为"缺页码"。
+    #   放宽后不静默放行：非半角连接符另打 [INFO] 提示（GB/T 7714 规定用半角 '-'），
+    #   判定合法、不计入 FAIL、不影响退出码。
     j_bad = []
     for r in refs_list:
         if '[J]' not in r:
@@ -358,10 +379,18 @@ def main():
         tail = re.sub(r'\s*DOI\s*[：:]\s*\S+\s*[.．]?\s*$', '', body, flags=re.I).strip()
         has_year = re.search(r'[，,]\s*(19|20)\d{2}', body)
         has_tail = re.search(
-            r'[：:]\s*(?:\d+\s*[\-–]\s*\d+|[A-Za-z]{0,3}\d[\w\-]*)\s*[.．]?\s*$', tail)
+            r'[：:]\s*(?:\d+\s*[\-–－—~～]\s*\d+|[A-Za-z]{0,3}\d[\w\-]*)\s*[.．]?\s*$', tail)
         if not (has_year and has_tail):
             j_bad.append(r)
     check("R9 期刊类'年,卷(期):页.'格式", not j_bad, str([r[:35] for r in j_bad]))
+
+    # 非半角页码连接符提示（v1.3.5，提示项，不计入 FAIL）
+    sep_bad = [r for r in refs_list
+               if re.search(r'[：:]\s*\d+\s*[－—~～]\s*\d+', r)]
+    if sep_bad:
+        print(f'[INFO] R9 页码区间连接符 — {len(sep_bad)} 处使用非半角连字符'
+              f'（如 {sep_bad[0][-24:].strip()}），GB/T 7714 规定用半角 "-"，'
+              f'按目标刊例核对后统一；不计入 FAIL')
 
     no_type = [r for r in refs_list if not TYPE_RE.search(r)]
     check('R9 文献类型标识', not no_type, str([r[:25] for r in no_type]))
